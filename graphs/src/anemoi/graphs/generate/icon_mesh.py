@@ -146,7 +146,7 @@ class ICONMultiMesh:
         cell_vertices: np.ndarray,
     ) -> tuple[list[np.ndarray], np.ndarray]:
         """Creates a new mesh with only the vertices at the desired level."""
-        vertex_mask = self.reflvl_vertex < self.max_level
+        vertex_mask = self.reflvl_vertex <= self.max_level
         num_vertices = vertex_mask.shape[0]
         vertex_glb2loc = np.zeros(num_vertices, dtype=int)
         vertex_glb2loc[vertex_mask] = np.arange(vertex_mask.sum())
@@ -298,7 +298,7 @@ class ICONCellDataGrid:
         num_cells = self.select_c.shape[0]
         num_vertices_per_cell = multi_mesh.cell_vertices.shape[1]
         src_list = np.kron(np.arange(num_cells), np.ones((1, num_vertices_per_cell), dtype=np.int64)).flatten()
-        dst_list = multi_mesh.cell_vertices[self.select_c[:, 0], :].flatten()
+        dst_list = multi_mesh.cell_vertices[self.select_c, :].flatten()
         edge_vertices = np.stack((src_list, dst_list), axis=1, dtype=np.int64)
         return edge_vertices
 

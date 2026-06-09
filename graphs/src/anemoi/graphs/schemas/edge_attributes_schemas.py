@@ -43,6 +43,15 @@ class EdgeAttributeFromNodeSchema(BaseModel):
     "Normalisation method applied to the edge attribute."
 
 
+class ElevationDeltaSchema(BaseModel):
+    target_: Literal["anemoi.graphs.edges.attributes.ElevationDelta",] = Field(..., alias="_target_")
+    "Edge attributes from node attribute"
+    norm: ImplementedNormalisationSchema = Field(
+        example="unit-std", description="normalisation method applied to the edge attribute."
+    )
+    filename: str = Field(default="", description="Elevation dataset (NetCDF).")
+
+
 class DirectionalHarmonicsSchema(BaseModel):
     target_: Literal["anemoi.graphs.edges.attributes.DirectionalHarmonics"] = Field(..., alias="_target_")
     "Directional harmonics from edge directions"
@@ -62,5 +71,9 @@ class RadialBasisFeaturesSchema(BaseModel):
 
 
 EdgeAttributeSchema = (
-    BaseEdgeAttributeSchema | EdgeAttributeFromNodeSchema | DirectionalHarmonicsSchema | RadialBasisFeaturesSchema
+    BaseEdgeAttributeSchema
+    | EdgeAttributeFromNodeSchema
+    | DirectionalHarmonicsSchema
+    | RadialBasisFeaturesSchema
+    | ElevationDeltaSchema
 )

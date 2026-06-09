@@ -12,7 +12,10 @@ import logging
 from abc import ABC
 from abc import abstractmethod
 
+import numpy as np
 import torch
+from netCDF4 import Dataset
+from scipy.spatial import cKDTree
 from torch_geometric.data.storage import NodeStorage
 from torch_geometric.nn.conv import MessagePassing
 from torch_geometric.typing import Adj
@@ -98,6 +101,188 @@ class EdgeDirection(BasePositionalBuilder):
     def compute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
         edge_dirs = compute_directions(source_coords=x_j, target_coords=x_i)
         return edge_dirs
+
+
+class ElevationDelta(BasePositionalBuilder):
+    """Computes height difference for bipartite graphs.
+
+    For each directed edge (j → i), returns the elevation difference
+    ``topo(i) - topo(j)``, i.e. positive values mean uphill.
+    """
+
+    def __init__(self, filename: str, norm: str | None = None, dtype: str = "float32"):
+        """Initialise the ElevationDelta builder.
+
+        Parameters
+        ----------
+        filename : str
+            Path to a NetCDF file containing ``clon``, ``clat`` and
+            ``topography_c`` variables (all in radians).
+        norm : str or None, optional
+            Normalisation mode forwarded to ``BasePositionalBuilder``.
+        dtype : str, optional
+            Floating‑point dtype forwarded to ``BasePositionalBuilder``.
+        """
+        # Load the NetCDF file and build the KD‑Tree *before* calling super(),
+        # because super().__init__() may trigger compute() in some frameworks.
+        data = self.load_topography_nc(filename)
+        self.kdtree_bundle = self.build_topography_kdtree(data["lon"], data["lat"], data["topo"])
+
+        super().__init__(norm=norm, dtype=dtype)
+
+    # ------------------------------------------------------------------
+    # I/O helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def load_topography_nc(path: str) -> dict[str, np.ndarray]:
+        """Load longitude, latitude and topography arrays from a NetCDF file.
+
+        Parameters
+        ----------
+        path : str
+            Full path to the NetCDF file.
+
+        Returns
+        -------
+        dict
+            Keys ``'lon'``, ``'lat'``, ``'topo'`` → 1‑D ``float64`` arrays
+            of shape ``(n_cells,)``.
+        """
+        with Dataset(path, mode="r") as nc:
+            lon = nc.variables["clon"][:].astype(np.float64)  # (n_cells,)
+            lat = nc.variables["clat"][:].astype(np.float64)  # (n_cells,)
+            topo = nc.variables["topography_c"][:].astype(np.float64)  # (n_cells,)
+
+        return {"lon": lon, "lat": lat, "topo": topo}
+
+    # ------------------------------------------------------------------
+    # Geometry helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _lonlat_to_xyz(lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
+        """Convert longitude/latitude (radians) to unit‑sphere Cartesian coords.
+
+        Parameters
+        ----------
+        lon, lat : ndarray
+            1‑D arrays of equal length, **in radians**.
+
+        Returns
+        -------
+        ndarray of shape (n, 3)
+        """
+        cos_lat = np.cos(lat)
+        x = cos_lat * np.cos(lon)
+        y = cos_lat * np.sin(lon)
+        z = np.sin(lat)
+        return np.column_stack((x, y, z))
+
+    # ------------------------------------------------------------------
+    # KD‑Tree construction & querying
+    # ------------------------------------------------------------------
+
+    def build_topography_kdtree(
+        self,
+        lon_grid: np.ndarray,
+        lat_grid: np.ndarray,
+        topo_grid: np.ndarray,
+    ) -> dict:
+        """Construct a KD‑Tree for fast nearest‑neighbour topography queries.
+
+        Parameters
+        ----------
+        lon_grid, lat_grid, topo_grid : 1‑D ndarray of equal length
+
+        Returns
+        -------
+        dict
+            ``'tree'`` – ``cKDTree`` on unit‑sphere 3‑D coords,
+            ``'topo'`` – original topography values (1‑D ndarray),
+            ``'xyz'``  – 3‑D coordinates used to build the tree.
+        """
+        xyz = self._lonlat_to_xyz(lon_grid, lat_grid)  # (n_cells, 3)
+        tree = cKDTree(xyz)
+        return {"tree": tree, "topo": topo_grid, "xyz": xyz}
+
+    def nearest_topography(
+        self,
+        query_lons: np.ndarray,
+        query_lats: np.ndarray,
+        *,
+        max_distance_km: float | None = None,
+    ) -> np.ndarray:
+        """Return the ``topography_c`` value of the nearest grid cell for every
+        (lon, lat) query pair.
+
+        Parameters
+        ----------
+        query_lons, query_lats : array‑like
+            Query coordinates **in radians**, shape ``(m,)``.
+        max_distance_km : float, optional
+            Points whose nearest grid cell is farther than this threshold
+            (great‑circle distance) receive ``np.nan``.
+
+        Returns
+        -------
+        np.ndarray
+            1‑D ``float64`` array of shape ``(m,)``.
+        """
+        query_lons = np.asarray(query_lons, dtype=np.float64)
+        query_lats = np.asarray(query_lats, dtype=np.float64)
+
+        query_xyz = self._lonlat_to_xyz(query_lons, query_lats)  # (m, 3)
+        distances, idx = self.kdtree_bundle["tree"].query(query_xyz, k=1)
+        topo_vals: np.ndarray = self.kdtree_bundle["topo"][idx].copy()
+
+        if max_distance_km is not None:
+            # Chord length d on unit sphere → great‑circle angle θ = 2·arcsin(d/2)
+            R_km = 6_371.0
+            theta = 2.0 * np.arcsin(np.clip(distances / 2.0, 0.0, 1.0))
+            gc_dist_km = R_km * theta
+            topo_vals[gc_dist_km > max_distance_km] = np.nan
+
+        return topo_vals
+
+    # ------------------------------------------------------------------
+    # Core feature computation
+    # ------------------------------------------------------------------
+
+    def compute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
+        """Compute the signed elevation difference ``topo(i) − topo(j)`` for
+        every directed edge j → i.
+
+        Parameters
+        ----------
+        x_i : torch.Tensor, shape (E, D)
+            Target‑node coordinates; ``x_i[:, 0]`` = lat, ``x_i[:, 1]`` = lon
+            (radians).
+        x_j : torch.Tensor, shape (E, D)
+            Source‑node coordinates; same convention.
+
+        Returns
+        -------
+        torch.Tensor, shape (E, 1)
+            Elevation delta in the same units as ``topography_c`` (typically
+            metres), with the dtype requested at construction time.
+        """
+        # Detach and move to CPU/NumPy for the KD‑Tree query
+        lats_i = x_i[:, 0].detach().cpu().numpy()
+        lons_i = x_i[:, 1].detach().cpu().numpy()
+        lats_j = x_j[:, 0].detach().cpu().numpy()
+        lons_j = x_j[:, 1].detach().cpu().numpy()
+
+        topo_i = self.nearest_topography(query_lons=lons_i, query_lats=lats_i)
+        topo_j = self.nearest_topography(query_lons=lons_j, query_lats=lats_j)
+
+        delta = topo_i - topo_j  # (E,) float64 ndarray
+
+        return (
+            torch.from_numpy(delta)
+            .to(dtype=getattr(torch, self.dtype))  # honour the requested dtype
+            .unsqueeze(-1)  # → (E, 1)
+        )
 
 
 class DirectionalHarmonics(EdgeDirection):
